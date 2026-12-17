@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.sarif.json
+_ci_dirty/
+_ci_clean/

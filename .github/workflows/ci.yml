@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate action.yml Marketplace metadata
+        shell: python
+        run: |
+          import pathlib, re
+          txt = pathlib.Path("action.yml").read_text(encoding="utf-8")
+          m_desc = re.search(r'^description:\s*"([^"]+)"', txt, re.M)
+          assert m_desc and len(m_desc.group(1)) <= 125
+          assert 'using: "composite"' in txt
+          assert 'icon: "trending-down"' in txt and 'color: "orange"' in txt
+          print("ACTION_YML_OK")
+      - name: Create synthetic dirty and clean FinOps fixtures
+        shell: python
+        run: |
+          import pathlib
+          dirty = pathlib.Path("_ci_dirty")
+          dirty.mkdir(exist_ok=True)
+          (dirty / "agent.py").write_text(
+              "def run(docs):\n"
+              "    system_prompt = f\"Today is {datetime.now()}\"\n"
+              "    while True:\n"
+              "        for doc in docs:\n"
+              "            client.chat.completions.create(model=\"gpt-4-32k\", stream=True, messages=[])\n"
+              "    table.scan(TableName=\"events\")\n",
+              encoding="utf-8",
+          )
+          (dirty / "main.tf").write_text(
+              "resource \"aws_db_instance\" \"pg\" {\n  instance_class = \"db.r6g.8xlarge\"\n}\n"
+              "resource \"aws_nat_gateway\" \"nat\" {\n  subnet_id = aws_subnet.pub.id\n}\n"
+              "resource \"aws_cloudwatch_log_group\" \"lg\" {\n  name = \"/api\"\n}\n"
+              "resource \"aws_s3_bucket\" \"b\" {\n  bucket = \"logs\"\n}\n"
+              "resource \"aws_s3_bucket_notification\" \"n\" {\n  events = [\"s3:ObjectCreated:*\"]\n}\n"
+              "resource \"aws_lambda_function\" \"fn\" {\n  memory_size = 10240\n  timeout = 900\n}\n",
+              encoding="utf-8",
+          )
+          (dirty / "worker.yaml").write_text(
+              "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 20\n  template:\n    spec:\n      containers:\n        - name: app\n",
+              encoding="utf-8",
+          )
+          clean = pathlib.Path("_ci_clean")
+          clean.mkdir(exist_ok=True)
+          (clean / "safe.py").write_text(
+              "MAX_STEPS = 5\nSYSTEM_PROMPT = \"Summarize\"\n"
+              "def run(doc):\n"
+              "    return client.chat.completions.create(model=\"gpt-4o-mini\", max_tokens=256, timeout=15)\n",
+              encoding="utf-8",
+          )
+          (clean / "safe.tf").write_text(
+              "resource \"aws_db_instance\" \"pg\" {\n  instance_class = \"db.t4g.medium\"\n}\n"
+              "resource \"aws_cloudwatch_log_group\" \"lg\" {\n  retention_in_days = 30\n}\n",
+              encoding="utf-8",
+          )
+      - name: Run Action on dirty fixture (expect BLOCK + budget breach)
+        id: dirty_run
+        uses: ./
+        with:
+          mode: workspace
+          path: _ci_dirty
+          monthly-budget-cap-usd: "1500"
+          sarif-file: _ci_dirty.sarif.json
+          fail-on-critical: "false"
+      - name: Assert dirty SARIF, USD exposure, and blocking exit
+        shell: python
+        env:
+          VERDICT: ${{ steps.dirty_run.outputs.verdict }}
+          USD: ${{ steps.dirty_run.outputs.est-monthly-usd }}
+          BREACHED: ${{ steps.dirty_run.outputs.budget-breached }}
+        run: |
+          import json, os, pathlib, subprocess, sys
+          assert os.environ["VERDICT"] == "BLOCK"
+          assert int(os.environ["USD"]) >= 18000
+          assert os.environ["BREACHED"] == "true"
+          rules = {r["ruleId"] for r in json.loads(pathlib.Path("_ci_dirty.sarif.json").read_text(encoding="utf-8"))["runs"][0]["results"]}
+          assert len(rules) == 15, f"Expected 15 FinOps rules, got {len(rules)}: {sorted(rules)}"
+          env = dict(os.environ)
+          env.update({"BV_MODE": "workspace", "BV_PATH": "_ci_dirty", "BV_FAIL_ON_CRITICAL": "true", "BV_SARIF_FILE": "_ci_block.sarif.json"})
+          proc = subprocess.run([sys.executable, "src/gate.py"], env=env, capture_output=True, text=True)
+          assert proc.returncode == 1
+          print("DIRTY_RED_OK", len(rules), os.environ["USD"])
+      - name: Run Action on clean fixture (expect PASS)
+        id: clean_run
+        uses: ./
+        with:
+          mode: workspace
+          path: _ci_clean
+          monthly-budget-cap-usd: "1500"
+          sarif-file: _ci_clean.sarif.json
+          fail-on-critical: "true"
+      - name: Assert clean PASS verdict
+        shell: python
+        env:
+          VERDICT: ${{ steps.clean_run.outputs.verdict }}
+          USD: ${{ steps.clean_run.outputs.est-monthly-usd }}
+        run: |
+          import os
+          assert os.environ["VERDICT"] == "PASS" and int(os.environ["USD"]) == 0
+          print("CLEAN_GREEN_OK")

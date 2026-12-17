@@ -1,0 +1,75 @@
+name: "BurnValve Cloud FinOps & AI Spend Gate"
+author: "Past Light"
+description: "100% offline AI/LLM token loop & Terraform/K8s/Serverless cost-bomb gate with USD exposure, Job Summary & SARIF 2.1.0."
+
+branding:
+  icon: "trending-down"
+  color: "orange"
+
+inputs:
+  mode:
+    description: "Scan mode: diff (git diff against base-ref) or workspace (scan supported files under path)."
+    required: false
+    default: "diff"
+  path:
+    description: "Target directory or file path to audit."
+    required: false
+    default: "."
+  base-ref:
+    description: "Base git ref for diff mode. Defaults to GITHUB_BASE_REF, origin/main, or HEAD~1."
+    required: false
+    default: ""
+  monthly-budget-cap-usd:
+    description: "Optional maximum estimated worst-case monthly USD exposure before blocking (0 disables cap)."
+    required: false
+    default: "0"
+  sarif-file:
+    description: "Output path for SARIF 2.1.0 report."
+    required: false
+    default: "burnvalve.sarif.json"
+  fail-on-critical:
+    description: "Fail the workflow step on CRITICAL spend leaks or budget cap breach (true or false)."
+    required: false
+    default: "true"
+  write-summary:
+    description: "Write a clean Markdown FinOps burn report to GITHUB_STEP_SUMMARY (true or false)."
+    required: false
+    default: "true"
+
+outputs:
+  verdict:
+    description: "Audit verdict: PASS, WARN, or BLOCK."
+    value: ${{ steps.audit.outputs.verdict }}
+  est-monthly-usd:
+    description: "Estimated worst-case monthly USD burn exposure across active findings."
+    value: ${{ steps.audit.outputs.est-monthly-usd }}
+  budget-breached:
+    description: "Whether estimated monthly exposure exceeded monthly-budget-cap-usd (true or false)."
+    value: ${{ steps.audit.outputs.budget-breached }}
+  findings-count:
+    description: "Total active spend-leak findings."
+    value: ${{ steps.audit.outputs.findings-count }}
+  critical-count:
+    description: "Number of CRITICAL blocking findings."
+    value: ${{ steps.audit.outputs.critical-count }}
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 file."
+    value: ${{ steps.audit.outputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: audit
+      shell: python
+      env:
+        BV_MODE: ${{ inputs.mode }}
+        BV_PATH: ${{ inputs.path }}
+        BV_BASE_REF: ${{ inputs.base-ref }}
+        BV_BUDGET_CAP_USD: ${{ inputs.monthly-budget-cap-usd }}
+        BV_SARIF_FILE: ${{ inputs.sarif-file }}
+        BV_FAIL_ON_CRITICAL: ${{ inputs.fail-on-critical }}
+        BV_WRITE_SUMMARY: ${{ inputs.write-summary }}
+      run: |
+        import os, runpy
+        script = os.path.join(os.environ["GITHUB_ACTION_PATH"], "src", "gate.py")
+        runpy.run_path(script, run_name="__main__")
